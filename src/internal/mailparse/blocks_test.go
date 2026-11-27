@@ -31,7 +31,7 @@ func TestALetterKeepsItsOwnLayout(t *testing.T) {
 		<pre>  keep
   these  spaces</pre>
 		<hr>
-	</body></html>`})
+	</body></html>`}, nil)
 
 	if got := strings.Join(blockKinds(blocks), ","); got != "h2,p,item,item,item,p,pre,rule" {
 		t.Fatalf("kinds = %s", got)
@@ -74,7 +74,7 @@ func TestTheReaderDropsWhatThePageMustNotSee(t *testing.T) {
 	blocks := htmlBlocks([]string{`<p onclick="alert(1)">Safe</p>
 		<script>alert("x")</script>
 		<p><a href="javascript:alert(1)">bad</a> <a href="HTTPS://ok.example/">good</a></p>
-		<p><img src="https://tracker.example/p.gif" alt="A chart"></p>`})
+		<p><img src="https://tracker.example/p.gif" alt="A chart"></p>`}, nil)
 	var links []string
 	for _, block := range blocks {
 		for _, run := range block.Runs {
@@ -93,13 +93,21 @@ func TestTheReaderDropsWhatThePageMustNotSee(t *testing.T) {
 	if strings.Contains(all, "alert") || strings.Contains(all, "<") {
 		t.Fatalf("markup leaked: %q", all)
 	}
-	if !strings.Contains(all, "A chart") {
-		t.Fatalf("alt text lost: %q", all)
+	// A remote picture is drawn from its address, and its alt text is kept on
+	// the block the page names it with.
+	var picture *Block
+	for index := range blocks {
+		if blocks[index].Kind == "image" {
+			picture = &blocks[index]
+		}
+	}
+	if picture == nil || picture.Source != "https://tracker.example/p.gif" || picture.Text != "A chart" {
+		t.Fatalf("remote picture = %+v", picture)
 	}
 }
 
 func TestInlineMarkupKeepsOneSpace(t *testing.T) {
-	blocks := htmlBlocks([]string{`<p>Hello <b> bold </b> world &amp; <em>more</em></p>`})
+	blocks := htmlBlocks([]string{`<p>Hello <b> bold </b> world &amp; <em>more</em></p>`}, nil)
 	if len(blocks) != 1 {
 		t.Fatalf("blocks = %+v", blocks)
 	}
@@ -131,7 +139,7 @@ func TestTheLayoutStopsAtItsCap(t *testing.T) {
 		source.WriteString("<p>line</p>")
 	}
 	source.WriteString("</body>")
-	blocks := htmlBlocks([]string{source.String()})
+	blocks := htmlBlocks([]string{source.String()}, nil)
 	if len(blocks) != MaxBlocks {
 		t.Fatalf("blocks = %d", len(blocks))
 	}

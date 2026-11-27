@@ -74,12 +74,14 @@ type Attachment struct {
 
 // Body is what the reading pane draws. Blocks is the letter's own layout when
 // it has one; Text is the flattened words, kept for the list snippet and for
-// letters that are plain text only.
+// letters that are plain text only. Pictures are the inline parts the letter
+// carried, each as a data: URI the page draws without fetching.
 type Body struct {
 	Text        string       `json:"text"`
 	Blocks      []Block      `json:"blocks,omitempty"`
 	Links       []Link       `json:"links,omitempty"`
 	Attachments []Attachment `json:"attachments,omitempty"`
+	Pictures    []Picture    `json:"pictures,omitempty"`
 }
 
 // DecodeHeader reads one header block (the bytes IMAP returns for
@@ -158,10 +160,11 @@ func Extract(contentType, transferEncoding string, body []byte) Body {
 		Attachments: collector.attachments,
 	}
 	if len(collector.htmlSources) > 0 {
-		extracted.Blocks = htmlBlocks(collector.htmlSources)
+		extracted.Blocks = htmlBlocks(collector.htmlSources, collector.pictureTable())
 	} else if strings.TrimSpace(extracted.Text) != "" {
 		extracted.Blocks = textBlocks(extracted.Text)
 	}
+	collector.attachPictures(&extracted)
 	return extracted
 }
 
@@ -186,6 +189,8 @@ type collector struct {
 	links       []Link
 	linkURLs    map[string]bool
 	attachments []Attachment
+	pictures    []picture
+	pictureIDs  map[string]bool
 	bytes       int
 }
 
@@ -236,6 +241,18 @@ func walk(contentType, transferEncoding string, body []byte, depth int, out *col
 			name = decodeText(name)
 			isAttachment := strings.EqualFold(disposition, "attachment") || name != ""
 			decoded, size := decodeTransfer(partBody, partEncoding)
+			// An image the HTML part refers to by Content-ID is the letter's
+			// own picture, not a file to list — even when it carries a file
+			// name, as most mail clients give inline pictures one. Its bytes
+			// stay out of the text budget so a picture cannot push the letter
+			// out of the walk, and the declared image type is all it takes:
+			// the browser is the decoder, and it draws nothing it cannot.
+			if !strings.EqualFold(disposition, "attachment") &&
+				strings.HasPrefix(strings.ToLower(strings.SplitN(partType, ";", 2)[0]), "image/") {
+				if out.addPicture(partHeader.Get("Content-Id"), partType, decoded) {
+					continue
+				}
+			}
 			out.bytes += len(decoded)
 			if isAttachment {
 				if len(out.attachments) < MaxAttachments {
