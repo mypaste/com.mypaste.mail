@@ -37,6 +37,11 @@ const (
 	// MinLimit and MaxLimit bound one sync.
 	MinLimit = 10
 	MaxLimit = 100
+	// DefaultSyncEvery is the interval a reader starts with, in minutes.
+	DefaultSyncEvery = 15
+	// DefaultSwitchChord opens the account picker. It is a page-level chord,
+	// not a system shortcut: it only works while the panel has the keyboard.
+	DefaultSwitchChord = "meta+p"
 	// MaxTokenBytes bounds one OAuth token. Access tokens are around a
 	// kilobyte; a refresh token from any of these providers is not longer.
 	MaxTokenBytes = 8 << 10
@@ -101,11 +106,19 @@ type View struct {
 	AddedAt    string `json:"addedAt,omitempty"`
 }
 
-// Prefs are the reader's three choices.
+// SyncIntervals are the only automatic fetch intervals, in minutes. Zero
+// means the panel fetches only when the person asks (opening it, or R).
+var SyncIntervals = []int{0, 5, 15, 30, 60}
+
+// Prefs are the reader's choices.
 type Prefs struct {
-	Limit    int  `json:"limit"`
-	MarkSeen bool `json:"markSeen"`
-	Preview  bool `json:"preview"`
+	Limit     int  `json:"limit"`
+	MarkSeen  bool `json:"markSeen"`
+	Preview   bool `json:"preview"`
+	SyncEvery int  `json:"syncEvery"`
+	// SwitchChord is the key chord that lists the other mailboxes, in the
+	// canonical form NormalizeChord returns; empty means the shortcut is off.
+	SwitchChord string `json:"switchChord"`
 }
 
 // Local holds the marks that belong to this machine, not to the server. Keys
@@ -117,7 +130,8 @@ type Local struct {
 
 // DefaultPrefs is the reader before the person changes anything.
 func DefaultPrefs() Prefs {
-	return Prefs{Limit: 40, MarkSeen: true, Preview: true}
+	return Prefs{Limit: 40, MarkSeen: true, Preview: true, SyncEvery: DefaultSyncEvery,
+		SwitchChord: DefaultSwitchChord}
 }
 
 // DefaultLocal is an empty set of marks.
@@ -303,9 +317,11 @@ func Views(accounts []Account) []View {
 }
 
 type prefsJSON struct {
-	Limit    *int  `json:"limit"`
-	MarkSeen *bool `json:"markSeen"`
-	Preview  *bool `json:"preview"`
+	Limit       *int    `json:"limit"`
+	MarkSeen    *bool   `json:"markSeen"`
+	Preview     *bool   `json:"preview"`
+	SyncEvery   *int    `json:"syncEvery"`
+	SwitchChord *string `json:"switchChord"`
 }
 
 // DecodePrefs reads the stored preferences, applying defaults for keys a
@@ -328,6 +344,12 @@ func DecodePrefs(raw []byte) (Prefs, error) {
 	if decoded.Preview != nil {
 		prefs.Preview = *decoded.Preview
 	}
+	if decoded.SyncEvery != nil {
+		prefs.SyncEvery = *decoded.SyncEvery
+	}
+	if decoded.SwitchChord != nil {
+		prefs.SwitchChord = *decoded.SwitchChord
+	}
 	return NormalizePrefs(prefs)
 }
 
@@ -336,14 +358,88 @@ func NormalizePrefs(prefs Prefs) (Prefs, error) {
 	if prefs.Limit < MinLimit || prefs.Limit > MaxLimit {
 		return Prefs{}, fmt.Errorf("每次载入的封数必须在 %d 到 %d 之间", MinLimit, MaxLimit)
 	}
+	valid := false
+	for _, every := range SyncIntervals {
+		if prefs.SyncEvery == every {
+			valid = true
+			break
+		}
+	}
+	if !valid {
+		return Prefs{}, errors.New("自动收取的间隔只能是 0、5、15、30 或 60 分钟")
+	}
+	chord, err := NormalizeChord(prefs.SwitchChord)
+	if err != nil {
+		return Prefs{}, err
+	}
+	prefs.SwitchChord = chord
 	return prefs, nil
 }
 
-// EncodePrefs writes the three keys explicitly, so a later default change does
-// not silently reinterpret a saved document.
+// chordModifiers is the order a chord is written in, so the page and the
+// stored document spell the same three keys the same way.
+var chordModifiers = []string{"meta", "ctrl", "alt", "shift"}
+
+// NormalizeChord checks a key chord and returns its canonical form: lower
+// case, modifiers in one fixed order, the key last. An empty chord is the
+// shortcut switched off. A chord needs a primary modifier (meta, ctrl or alt)
+// so it can never shadow a plain key the reader types; shift alone is not
+// enough.
+func NormalizeChord(chord string) (string, error) {
+	chord = strings.ToLower(strings.TrimSpace(chord))
+	if chord == "" {
+		return "", nil
+	}
+	parts := strings.Split(chord, "+")
+	for index := range parts {
+		parts[index] = strings.TrimSpace(parts[index])
+	}
+	if len(parts) < 2 || len(parts) > len(chordModifiers)+1 {
+		return "", errors.New("快捷键需要至少一个修饰键和一个字母或数字")
+	}
+	key := parts[len(parts)-1]
+	if len(key) != 1 || !((key >= "a" && key <= "z") || (key >= "0" && key <= "9")) {
+		return "", errors.New("快捷键的最后一个键只能是字母或数字")
+	}
+	held := map[string]bool{}
+	primary := false
+	for _, part := range parts[:len(parts)-1] {
+		known := false
+		for _, modifier := range chordModifiers {
+			if part == modifier {
+				known = true
+				break
+			}
+		}
+		if !known {
+			return "", errors.New("快捷键的修饰键只能是 Meta、Ctrl、Alt 或 Shift")
+		}
+		if held[part] {
+			return "", errors.New("快捷键里的修饰键重复了")
+		}
+		held[part] = true
+		if part != "shift" {
+			primary = true
+		}
+	}
+	if !primary {
+		return "", errors.New("快捷键至少要有 Meta、Ctrl 或 Alt")
+	}
+	ordered := make([]string, 0, len(parts))
+	for _, modifier := range chordModifiers {
+		if held[modifier] {
+			ordered = append(ordered, modifier)
+		}
+	}
+	return strings.Join(append(ordered, key), "+"), nil
+}
+
+// EncodePrefs writes every key explicitly, so a later default change does not
+// silently reinterpret a saved document.
 func EncodePrefs(prefs Prefs) ([]byte, error) {
 	return json.Marshal(map[string]any{
 		"limit": prefs.Limit, "markSeen": prefs.MarkSeen, "preview": prefs.Preview,
+		"syncEvery": prefs.SyncEvery, "switchChord": prefs.SwitchChord,
 	})
 }
 

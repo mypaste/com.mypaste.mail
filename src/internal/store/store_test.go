@@ -72,13 +72,19 @@ func TestPrefsDefaultsAndBounds(t *testing.T) {
 	if err != nil || prefs != DefaultPrefs() {
 		t.Fatalf("defaults = %+v, %v", prefs, err)
 	}
-	raw, err := EncodePrefs(Prefs{Limit: 20, MarkSeen: false, Preview: true})
+	raw, err := EncodePrefs(Prefs{Limit: 20, MarkSeen: false, Preview: true, SyncEvery: 30})
 	if err != nil {
 		t.Fatalf("encode: %v", err)
 	}
 	decoded, err := DecodePrefs(raw)
-	if err != nil || decoded.Limit != 20 || decoded.MarkSeen {
+	if err != nil || decoded.Limit != 20 || decoded.MarkSeen || decoded.SyncEvery != 30 {
 		t.Fatalf("round trip = %+v, %v", decoded, err)
+	}
+	if off, err := DecodePrefs([]byte(`{"syncEvery": 0}`)); err != nil || off.SyncEvery != 0 {
+		t.Errorf("automatic fetch off = %+v, %v", off, err)
+	}
+	if _, err := NormalizePrefs(Prefs{Limit: 40, SyncEvery: 7}); err == nil {
+		t.Error("accepted an interval outside the closed set")
 	}
 	if _, err := NormalizePrefs(Prefs{Limit: MinLimit - 1}); err == nil {
 		t.Error("accepted a limit below the floor")
@@ -87,7 +93,7 @@ func TestPrefsDefaultsAndBounds(t *testing.T) {
 		t.Error("accepted a limit above the ceiling")
 	}
 	partial, err := DecodePrefs([]byte(`{"limit": 25}`))
-	if err != nil || partial.Limit != 25 || !partial.MarkSeen {
+	if err != nil || partial.Limit != 25 || !partial.MarkSeen || partial.SyncEvery != DefaultSyncEvery {
 		t.Errorf("partial document = %+v, %v", partial, err)
 	}
 }
@@ -135,5 +141,61 @@ func TestLocalRoundTrip(t *testing.T) {
 	decoded, err := DecodeLocal(raw)
 	if err != nil || !decoded.Flagged[key] || decoded.Snoozed[key] != 1_900_000_000_000 {
 		t.Fatalf("round trip = %+v, %v", decoded, err)
+	}
+}
+
+func TestSwitchChordIsCanonical(t *testing.T) {
+	cases := map[string]string{
+		"meta+p":        "meta+p",
+		" Meta + P ":    "meta+p",
+		"shift+meta+k":  "meta+shift+k",
+		"ctrl+alt+1":    "ctrl+alt+1",
+		"alt+ctrl+meta": "", // no key at the end
+		"":              "",
+	}
+	for input, want := range cases {
+		got, err := NormalizeChord(input)
+		if input == "alt+ctrl+meta" {
+			if err == nil {
+				t.Errorf("%q was accepted as %q", input, got)
+			}
+			continue
+		}
+		if err != nil || got != want {
+			t.Errorf("NormalizeChord(%q) = %q, %v; want %q", input, got, err, want)
+		}
+	}
+	for _, bad := range []string{"p", "shift+p", "meta+pp", "meta+f1", "cmd+p",
+		"meta+meta+p", "meta++p"} {
+		if chord, err := NormalizeChord(bad); err == nil {
+			t.Errorf("accepted %q as %q", bad, chord)
+		}
+	}
+}
+
+func TestPrefsCarryTheSwitchChord(t *testing.T) {
+	prefs := DefaultPrefs()
+	if prefs.SwitchChord != DefaultSwitchChord {
+		t.Fatalf("default chord = %q", prefs.SwitchChord)
+	}
+	raw, err := EncodePrefs(Prefs{Limit: 40, MarkSeen: true, Preview: true,
+		SyncEvery: 15, SwitchChord: "Shift+Meta+K"})
+	if err != nil {
+		t.Fatalf("encode: %v", err)
+	}
+	decoded, err := DecodePrefs(raw)
+	if err != nil || decoded.SwitchChord != "meta+shift+k" {
+		t.Fatalf("round trip chord = %q, %v", decoded.SwitchChord, err)
+	}
+	partial, err := DecodePrefs([]byte(`{"limit": 30}`))
+	if err != nil || partial.SwitchChord != DefaultSwitchChord {
+		t.Errorf("partial document chord = %q, %v", partial.SwitchChord, err)
+	}
+	off, err := DecodePrefs([]byte(`{"switchChord": ""}`))
+	if err != nil || off.SwitchChord != "" {
+		t.Errorf("switched-off chord = %q, %v", off.SwitchChord, err)
+	}
+	if _, err := NormalizePrefs(Prefs{Limit: 40, SyncEvery: 15, SwitchChord: "shift+p"}); err == nil {
+		t.Error("accepted a chord without a primary modifier")
 	}
 }

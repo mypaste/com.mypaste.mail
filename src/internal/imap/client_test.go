@@ -209,6 +209,11 @@ func TestReadMailbox(t *testing.T) {
 	if err != nil {
 		t.Fatalf("FetchSummaries: %v", err)
 	}
+	// The line goes to real servers byte for byte; Gmail rejects a doubled
+	// space in the argument list instead of tolerating it.
+	server.assertCommand(t, `A0005 UID FETCH 1:2,5 (UID FLAGS INTERNALDATE RFC822.SIZE `+
+		`BODY.PEEK[HEADER.FIELDS (FROM TO CC SUBJECT DATE MESSAGE-ID CONTENT-TYPE `+
+		`CONTENT-TRANSFER-ENCODING)] BODY.PEEK[TEXT]<0.64>)`)
 	if len(records) != 2 {
 		t.Fatalf("records = %d", len(records))
 	}
@@ -310,4 +315,43 @@ func TestQuoteEscapes(t *testing.T) {
 	if got := quote(`a"b\c`); got != `"a\"b\\c"` {
 		t.Errorf("quote = %q", got)
 	}
+}
+
+func TestSearchSinceAndFlagRefresh(t *testing.T) {
+	server := newFakeIMAP(t)
+	ctx := context.Background()
+	client, err := Dial(ctx, server.config())
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	if err := client.Login(ctx); err != nil {
+		t.Fatalf("Login: %v", err)
+	}
+	if _, _, err := client.Select(ctx, "INBOX"); err != nil {
+		t.Fatalf("Select: %v", err)
+	}
+	// The fake box lists 1, 2 and 5; the cached window ends at 3, so only 5
+	// is above it. "*" answers with the highest UID even when it is lower,
+	// which is why the client filters the answer itself.
+	uids, err := client.SearchSince(ctx, 3)
+	if err != nil {
+		t.Fatalf("SearchSince: %v", err)
+	}
+	server.assertCommand(t, "A0004 UID SEARCH UID 3:*")
+	if len(uids) != 1 || uids[0] != 5 {
+		t.Fatalf("uids = %v", uids)
+	}
+	flags, err := client.FetchFlags(ctx, []uint32{1, 5})
+	if err != nil {
+		t.Fatalf("FetchFlags: %v", err)
+	}
+	server.assertCommand(t, "A0005 UID FETCH 1,5 (UID FLAGS)")
+	if len(flags[1]) != 0 || len(flags[5]) != 1 || !strings.EqualFold(flags[5][0], `\Seen`) {
+		t.Fatalf("flags = %+v", flags)
+	}
+	empty, err := client.FetchFlags(ctx, nil)
+	if err != nil || len(empty) != 0 {
+		t.Fatalf("empty FetchFlags = %+v, %v", empty, err)
+	}
+	client.Logout()
 }
