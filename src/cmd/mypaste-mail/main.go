@@ -7,15 +7,19 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/mypaste/com.mypaste.mail/src/internal/classify"
@@ -28,7 +32,7 @@ import (
 )
 
 // Version is the extension version written into the package manifest.
-const Version = "1.1.17"
+const Version = "1.2.0"
 
 const (
 	commandRequest = "mail.call"
@@ -36,6 +40,12 @@ const (
 	prefsKey       = "prefs.json"
 	localKey       = "local.json"
 	cacheKey       = "cache.json"
+	// pendingKey holds one started browser login between its two calls. It
+	// carries the state and PKCE verifier the exchange needs, never a code.
+	pendingKey = "pending-auth.json"
+	// pendingLife is how long a started login may wait to be finished: past it
+	// the provider has expired the code anyway.
+	pendingLife = 20 * time.Minute
 	// previewBytes is how much of a body the list fetch reads for its snippet.
 	previewBytes = 2048
 	// bodyLimit is how much of one body the reading pane may request.
@@ -103,6 +113,9 @@ type request struct {
 	Seen    *bool         `json:"seen,omitempty"`
 	Prefs   *store.Prefs  `json:"prefs,omitempty"`
 	Local   *store.Local  `json:"local,omitempty"`
+	// Callback is the address the browser ended on, pasted by the person to
+	// finish a login whose redirect never reached this runtime.
+	Callback string `json:"callback,omitempty"`
 	// Text and Target belong to the translate action: one block of an open
 	// letter and the language to render it into.
 	Text   string `json:"text,omitempty"`
@@ -141,8 +154,10 @@ type answer struct {
 	Messages []messageView `json:"messages,omitempty"`
 	Total    int           `json:"total,omitempty"`
 	// Fetched counts the messages this sync downloaded: zero means the window
-	// was already current and only flags moved.
+	// was already current and only flags moved. Skipped counts the older ones
+	// of a burst too wide for the window; they stay on the server.
 	Fetched  int    `json:"fetched,omitempty"`
+	Skipped  int    `json:"skipped,omitempty"`
 	SyncedAt string `json:"syncedAt,omitempty"`
 	// Translation is the translate action's answer for one block.
 	Translation string    `json:"translation,omitempty"`
@@ -207,6 +222,8 @@ func dispatch(ctx context.Context, repo *repository, asked request) (answer, err
 		return testAccount(ctx, repo, asked.Account)
 	case "auth.begin":
 		return repo.beginAuth(ctx, asked.ID)
+	case "auth.finish":
+		return repo.finishAuth(ctx, asked.ID, asked.Callback)
 	case "prefs.save":
 		return repo.savePrefs(ctx, asked.Prefs)
 	case "local.save":
@@ -613,6 +630,41 @@ func clientIDFor(account store.Account) string {
 	return oauth.ConfiguredClientID(account.Provider)
 }
 
+// pendingLogin is one browser login waiting for its redirect. The runtime
+// serves one call per process, so the listener dies with the call that opened
+// the browser: what remains here is what a later auth.finish needs to exchange
+// the code the browser ended on. It never holds the code itself.
+type pendingLogin struct {
+	AccountID string        `json:"accountId"`
+	Flow      oauth.Pending `json:"flow"`
+	StartedAt int64         `json:"startedAtUnix"`
+}
+
+var errNoPending = errors.New("还没有正在进行的登录，请先点「用浏览器登录」")
+
+func (r *repository) savePending(ctx context.Context, pending pendingLogin) error {
+	raw, err := json.Marshal(pending)
+	if err != nil {
+		return err
+	}
+	return r.client.Write(ctx, pendingKey, raw)
+}
+
+func (r *repository) pending(ctx context.Context) (pendingLogin, error) {
+	raw, present, err := r.client.Read(ctx, pendingKey)
+	if err != nil {
+		return pendingLogin{}, errors.New("读取登录记录失败：" + err.Error())
+	}
+	if !present || len(raw) == 0 {
+		return pendingLogin{}, errNoPending
+	}
+	var pending pendingLogin
+	if err := json.Unmarshal(raw, &pending); err != nil {
+		return pendingLogin{}, errNoPending
+	}
+	return pending, nil
+}
+
 // beginAuth runs one browser login for an account that uses the browser and
 // keeps the grant. The page shows nothing of it but the account view.
 func (r *repository) beginAuth(ctx context.Context, id string) (answer, error) {
@@ -628,10 +680,57 @@ func (r *repository) beginAuth(ctx context.Context, id string) (answer, error) {
 		return answer{}, err
 	}
 	defer flow.Close()
+	// Keep what finishing the exchange needs before the browser is opened: the
+	// redirect may land on a port this call no longer holds, and the person can
+	// finish the login by pasting the address the browser ended on.
+	if err := r.savePending(ctx, pendingLogin{
+		AccountID: account.ID, Flow: flow.Pending(), StartedAt: time.Now().Unix(),
+	}); err != nil {
+		return answer{}, err
+	}
 	tokens, err := flow.Wait(ctx, oauth.Open)
+	if err != nil {
+		if errors.Is(err, oauth.ErrNoCallback) {
+			return answer{}, errors.New("浏览器的登录没有回到 MyPaste。把浏览器地址栏里的整段地址粘贴到下面，再点「完成登录」")
+		}
+		return answer{}, err
+	}
+	return r.keepGrant(ctx, account, tokens)
+}
+
+// finishAuth completes a login from the address the browser ended on, for the
+// case where the redirect never reached the runtime that opened the browser.
+func (r *repository) finishAuth(ctx context.Context, id, callback string) (answer, error) {
+	pending, err := r.pending(ctx)
 	if err != nil {
 		return answer{}, err
 	}
+	if pending.AccountID != id {
+		return answer{}, errNoPending
+	}
+	if time.Since(time.Unix(pending.StartedAt, 0)) > pendingLife {
+		_ = r.client.Delete(ctx, pendingKey)
+		return answer{}, errors.New("这次登录已经过期，请重新点一次「用浏览器登录」")
+	}
+	account, err := r.find(ctx, id)
+	if err != nil {
+		return answer{}, err
+	}
+	flow, err := oauth.Resume(pending.Flow)
+	if err != nil {
+		return answer{}, err
+	}
+	tokens, err := flow.Finish(ctx, callback)
+	if err != nil {
+		return answer{}, err
+	}
+	return r.keepGrant(ctx, account, tokens)
+}
+
+// keepGrant writes the grant an exchange returned into the account, clears the
+// pending login, and uses the grant the way a sync will, so the page can say
+// the mailbox answered instead of hoping it will.
+func (r *repository) keepGrant(ctx context.Context, account store.Account, tokens oauth.Tokens) (answer, error) {
 	if tokens.Refresh == "" {
 		return answer{}, errors.New("服务商没有发回长期授权，请重新登录一次")
 	}
@@ -643,6 +742,22 @@ func (r *repository) beginAuth(ctx context.Context, id string) (answer, error) {
 	granted.RefreshToken = tokens.Refresh
 	granted.AccessToken = tokens.Access
 	granted.AccessExpiry = tokens.Expiry.Unix()
+	// The grant is used before it is kept: a browser that was signed in to a
+	// different mailbox hands back a token for that mailbox, Gmail refuses it
+	// for this address, and storing it would leave the account retrying a
+	// grant that can never work.
+	client, _, _, err := r.connect(ctx, granted)
+	if err != nil {
+		_ = r.client.Delete(ctx, pendingKey)
+		var authFailure *imap.AuthError
+		if errors.As(err, &authFailure) {
+			return answer{}, errors.New("浏览器登录回来了，但服务器不认这次授权（" +
+				authFailure.Error() + "）。授权时浏览器里登录的必须就是 " +
+				granted.Address + " 这个邮箱；请先用这个地址登录网页版邮箱（或开一个无痕窗口），再点一次「用浏览器登录」")
+		}
+		return answer{}, err
+	}
+	client.Logout()
 	for index := range accounts {
 		if accounts[index].ID == granted.ID {
 			accounts[index] = granted
@@ -652,13 +767,7 @@ func (r *repository) beginAuth(ctx context.Context, id string) (answer, error) {
 	if err := r.saveAccounts(ctx, accounts); err != nil {
 		return answer{}, err
 	}
-	// Use the grant the way a sync will, so the page can say the mailbox
-	// answered instead of hoping it will.
-	client, _, _, err := r.connect(ctx, granted)
-	if err != nil {
-		return answer{}, err
-	}
-	client.Logout()
+	_ = r.client.Delete(ctx, pendingKey)
 	return answer{OK: true, Accounts: store.Views(accounts)}, nil
 }
 
@@ -737,10 +846,10 @@ func (r *repository) sync(ctx context.Context, id string) (answer, error) {
 		return answer{}, err
 	}
 	cache := caches[account.ID]
-	fetched := 0
+	fetched, skipped := 0, 0
 	reused := cache.UIDValidity == uidValidity && cache.High > 0 && len(cache.Messages) > 0
 	if reused {
-		cache, fetched, err = reconcile(ctx, client, cache, prefs.Limit, preview)
+		cache, fetched, skipped, err = reconcile(ctx, client, cache, prefs.Limit, preview)
 		if err != nil {
 			return answer{}, err
 		}
@@ -752,6 +861,9 @@ func (r *repository) sync(ctx context.Context, id string) (answer, error) {
 		if err != nil {
 			return answer{}, err
 		}
+		// A plain page is the newest limit messages by definition; nothing was
+		// jumped over inside it.
+		skipped = 0
 	}
 	cache.UIDValidity = uidValidity
 	cache.SyncedAt = time.Now().UTC().Format(time.RFC3339)
@@ -765,7 +877,7 @@ func (r *repository) sync(ctx context.Context, id string) (answer, error) {
 	}
 	return answer{
 		OK: true, Messages: messages, Total: exists, Fetched: fetched,
-		SyncedAt: cache.SyncedAt,
+		Skipped: skipped, SyncedAt: cache.SyncedAt,
 	}, nil
 }
 
@@ -782,12 +894,14 @@ type folder interface {
 
 // reconcile folds the server's current view into a cached window: only the
 // UIDs above the window's high mark are downloaded, the window's own flags are
-// refreshed, and messages the server no longer lists are dropped.
-func reconcile(ctx context.Context, client folder, cache store.Cache, limit, preview int) (store.Cache, int, error) {
+// refreshed, and messages the server no longer lists are dropped. It answers
+// how many it downloaded and how many of a burst too wide for the window it
+// left on the server.
+func reconcile(ctx context.Context, client folder, cache store.Cache, limit, preview int) (store.Cache, int, int, error) {
 	low := cache.Messages[len(cache.Messages)-1].UID
 	uids, err := client.SearchSince(ctx, low)
 	if err != nil {
-		return cache, 0, err
+		return cache, 0, 0, err
 	}
 	present := make(map[uint32]bool, len(uids))
 	fresh := make([]uint32, 0, len(uids))
@@ -805,19 +919,26 @@ func reconcile(ctx context.Context, client folder, cache store.Cache, limit, pre
 	}
 	flags, err := client.FetchFlags(ctx, entryUIDs(kept))
 	if err != nil {
-		return cache, 0, err
+		return cache, 0, 0, err
 	}
 	for index := range kept {
 		if set, ok := flags[kept[index].UID]; ok {
 			kept[index].Seen = seenFlag(set)
 		}
 	}
-	if len(fresh) > limit {
-		fresh = fresh[len(fresh)-limit:]
+	// The configured limit bounds a quiet sync, not a burst: when a hundred
+	// letters land between two fetches, the newest MaxLimit are read whole so
+	// none of them is jumped over silently, and trimWindow then keeps every
+	// unread one. Only a burst wider than MaxLimit leaves messages behind, and
+	// those are counted in the answer so the page can say where they went.
+	skipped := 0
+	if len(fresh) > store.MaxLimit {
+		skipped = len(fresh) - store.MaxLimit
+		fresh = fresh[len(fresh)-store.MaxLimit:]
 	}
 	records, err := client.FetchSummaries(ctx, fresh, preview)
 	if err != nil {
-		return cache, 0, err
+		return cache, 0, 0, err
 	}
 	entries := kept
 	for _, record := range records {
@@ -829,9 +950,9 @@ func reconcile(ctx context.Context, client folder, cache store.Cache, limit, pre
 	}
 	trimmed, err := trimWindow(window, limit)
 	if err != nil {
-		return cache, 0, err
+		return cache, 0, 0, err
 	}
-	return trimmed, len(records), nil
+	return trimmed, len(records), skipped, nil
 }
 
 // fillWindow reads the newest limit messages from scratch. It is the first
@@ -861,15 +982,28 @@ func fillWindow(ctx context.Context, client folder, cache store.Cache, limit, pr
 }
 
 // trimWindow bounds a window the way the page draws it: newest first, at most
-// limit entries.
+// limit entries — and never fewer than the newest unread message needs. A
+// burst of mail therefore stays in the list in full (up to MaxLimit) while it
+// is unread, and the window settles back to the configured limit once it has
+// been read. That is what keeps a hundred new letters from silently losing
+// sixty of themselves the moment they are fetched.
 func trimWindow(window store.Cache, limit int) (store.Cache, error) {
 	normalized, err := store.NormalizeCache(window)
 	if err != nil {
 		return store.Cache{}, err
 	}
 	sortEntries(normalized.Messages)
-	if len(normalized.Messages) > limit {
-		normalized.Messages = normalized.Messages[:limit]
+	keep := limit
+	for index, entry := range normalized.Messages {
+		if !entry.Seen && index+1 > keep {
+			keep = index + 1
+		}
+	}
+	if keep > store.MaxLimit {
+		keep = store.MaxLimit
+	}
+	if len(normalized.Messages) > keep {
+		normalized.Messages = normalized.Messages[:keep]
 	}
 	return normalized, nil
 }
@@ -968,7 +1102,7 @@ func (r *repository) message(ctx context.Context, id string, uid uint32) (answer
 	if err != nil {
 		header = mailparse.Header{Subject: "（邮件头无法读取）"}
 	}
-	body := mailparse.Extract(header.ContentType, header.Encoding, record.Text)
+	body := mailparse.ExtractDocument(header.ContentType, header.Encoding, record.Text)
 	seen := record.Seen()
 	if prefs.MarkSeen && !seen {
 		if err := client.StoreSeen(ctx, uid, true); err == nil {
@@ -1040,8 +1174,9 @@ func failureOf(err error) *failure {
 	var authFailure *imap.AuthError
 	if errors.As(err, &authFailure) {
 		return &failure{Code: "auth", Message: authFailure.Error() +
-			"。用浏览器登录的邮箱请在设置里点「重新授权」；用授权码的，Gmail 请使用应用专用密码，" +
-			"QQ / 163 请使用授权码，并在邮箱设置里开启 IMAP 后再试。"}
+			"。用浏览器登录的邮箱：点「重新授权」，并且浏览器里要登录这个邮箱本身。" +
+			"用授权码的：Gmail 用 16 位应用专用密码（粘贴时带空格也可以），" +
+			"QQ / 163 用授权码，并先在邮箱设置里开启 IMAP。"}
 	}
 	var networkFailure *imap.NetworkError
 	if errors.As(err, &networkFailure) {
@@ -1077,7 +1212,28 @@ func describeNetwork(failure *imap.NetworkError) string {
 	if errors.As(failure.Err, &dnsFailure) {
 		return "找不到服务器地址 " + dnsFailure.Name + "。"
 	}
+	if isClosedConnection(failure.Err) {
+		return "连接 " + failure.Address + " 时被对端中断了" + attemptsWord(failure.Attempts) +
+			"。代理或网络在建立连接时断开了，请检查代理规则后重试。"
+	}
 	return "无法连接 " + failure.Address + "：" + failure.Err.Error()
+}
+
+// isClosedConnection reports a peer that hung up before the IMAP conversation
+// began — the shape a TUN or proxy route takes when it drops the handshake.
+func isClosedConnection(err error) bool {
+	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, net.ErrClosed) || errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, syscall.EPIPE)
+}
+
+// attemptsWord says how many tries a closed connection took, so the sentence
+// does not read like a single unlucky dial.
+func attemptsWord(attempts int) string {
+	if attempts <= 1 {
+		return ""
+	}
+	return "（试了 " + strconv.Itoa(attempts) + " 次）"
 }
 
 func deadline(ms int64) (context.Context, context.CancelFunc) {
@@ -1092,11 +1248,16 @@ func deadline(ms int64) (context.Context, context.CancelFunc) {
 }
 
 func encode(value answer) (string, error) {
-	encoded, err := json.Marshal(value)
-	if err != nil {
+	var buffer bytes.Buffer
+	encoder := json.NewEncoder(&buffer)
+	// A letter's document is its own markup; escaping every tag would inflate
+	// it several times over and spend the host's answer room on escapes. JSON
+	// is not an HTML context, so the encoder writes it as it is.
+	encoder.SetEscapeHTML(false)
+	if err := encoder.Encode(value); err != nil {
 		return "", errors.New("无法编码结果")
 	}
-	return string(encoded), nil
+	return strings.TrimSuffix(buffer.String(), "\n"), nil
 }
 
 func write(client *hook.Client, payload response) {
