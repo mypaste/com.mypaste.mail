@@ -1,8 +1,8 @@
 # 来信
 
-MyPaste extension `com.mypaste.mail` (version `1.2.0`).
+MyPaste extension `com.mypaste.mail` (version `1.2.1`).
 
-设置窗口里有两个邮件页：「来信」（`Ctrl+Alt+M`）读收件箱，「邮箱账户」管理账户。读信页的设置面板只指向账户页，不再随添加 / 修改表单一起变长：账户列表（测试、重新授权、编辑、移除）与表单都在「邮箱账户」里。
+设置窗口里只有一个邮件页：「来信」（`Ctrl+Alt+M`）读收件箱，账户管理是同一窗口里的一景。设置窗口标题带的每一格都来自 `menus`，所以账户不另开一页——标题带只留「来信」，点设置面板的「管理」、空收件箱里的「添加邮箱」，或切换邮箱弹层的「管理邮箱账户…」都进入同一景，返回或 Esc 回到收件箱并当场重读列表。这一景拥有账户列表（测试、重新授权、编辑、移除）与表单，读信页的设置面板不随添加 / 修改表单一起变长。
 
 在设置窗口里读收件箱：直接连接 IMAP（Gmail、QQ 邮箱、163、Outlook、iCloud 或自定义服务器）。Gmail 与 Outlook 可以在浏览器里登录，不用生成密码；其他邮箱用授权码。按来信、待读、通知、稍后、标星分类阅读，J K 翻阅、U 标已读、F 标星、S 稍后。在信件工具栏点「翻译」时逐段给出译文，原文分段经宿主代理发往所选的翻译服务，首选服务出错会自动改用备用；没点过的信不会发往任何地方，译文不保存。
 
@@ -22,7 +22,7 @@ This repository is an independent copy extracted from the former `mypaste-code-e
 
 ## Build
 
-The manifest plus `panel.html`, `accounts.html` and the Go program under `src/` make the package; the runtime binary is built per platform by the publisher (`python3 scripts/build-official.py` in the extensions working repository). The archive layout is `mypaste.plugin.json`, `panel.html`, `accounts.html` and `bin/<goos>/<goarch>/mail`.
+The manifest plus `panel.html` and the Go program under `src/` make the package; the runtime binary is built per platform by the publisher (`python3 scripts/build-official.py` in the extensions working repository). The archive layout is `mypaste.plugin.json`, `panel.html` and `bin/<goos>/<goarch>/mail`.
 
 ## Tests
 
