@@ -31,3 +31,9 @@ The manifest plus `panel.html` and the Go program under `src/` make the package;
 ```sh
 cd src && go test ./...
 ```
+
+## 致谢
+
+IMAP 按 RFC 3501（IMAP4rev1）实现：https://www.rfc-editor.org/rfc/rfc3501 。字符集与 HTML 解析使用 golang.org/x/text 与 golang.org/x/net（BSD-3-Clause）：https://pkg.go.dev/golang.org/x/text 、https://pkg.go.dev/golang.org/x/net 。翻译只在点「翻译」时请求 Google 翻译（https://translate.google.com）、MyMemory（https://mymemory.translated.net）与 B 站 Index-Translate（https://index-translate.bilibili.com）；OpenAI / Claude 兼容服务的地址由你在设置里填写。
+
+窗口、主题与剪贴板由 MyPaste 宿主提供：https://github.com/mypaste 。
