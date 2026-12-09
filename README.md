@@ -1,6 +1,6 @@
 # 来信
 
-MyPaste extension `com.mypaste.mail` (version `1.2.8`).
+MyPaste extension `com.mypaste.mail` (version `1.4.6`).
 
 这个页面也列在 ⌘K 启动器里：输入 `>` 找到「来信」即可打开。
 
